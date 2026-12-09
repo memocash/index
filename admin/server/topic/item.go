@@ -20,6 +20,7 @@ import (
 var typeOfBytes = reflect.TypeOf([]byte(nil))
 var typeOfBytes25 = reflect.TypeOf([25]byte{})
 var typeOfBytes32 = reflect.TypeOf([32]byte{})
+var typeOfLockAddr = reflect.TypeOf(wallet.LockAddr{})
 
 var itemRoute = admin.Route{
 	Pattern: admin.UrlTopicItem,
@@ -44,59 +45,7 @@ var itemRoute = admin.Route{
 			log.Printf("error unexpected message count: %d", len(dbClient.Messages))
 			return
 		}
-		var props = make(map[string]interface{})
-		for _, topic := range item.GetTopicsSorted() {
-			if topic.GetTopic() != topicItemRequest.Topic {
-				continue
-			}
-			objType := reflect.ValueOf(topic).Elem().Type()
-			obj := reflect.New(objType).Interface().(db.Object)
-			obj.SetUid(dbClient.Messages[0].Uid)
-			obj.Deserialize(dbClient.Messages[0].Message)
-			elem := reflect.ValueOf(obj).Elem()
-			for i := 0; i < objType.NumField(); i++ {
-				fieldValue := elem.Field(i)
-				fieldName := elem.Type().Field(i).Name
-				switch fieldValue.Kind() {
-				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-					props[fieldName] = strconv.FormatInt(fieldValue.Int(), 10)
-				case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-					props[fieldName] = strconv.FormatUint(fieldValue.Uint(), 10)
-				case reflect.Slice:
-					if fieldValue.Type() == typeOfBytes {
-						if strings.Contains(strings.ToLower(fieldName), "txhash") ||
-							strings.Contains(strings.ToLower(fieldName), "blockhash") {
-							props[fieldName] = hex.EncodeToString(jutil.ByteReverse(fieldValue.Bytes()))
-						} else {
-							props[fieldName] = hex.EncodeToString(fieldValue.Bytes())
-						}
-					} else {
-						props[fieldName] = fieldValue.String()
-					}
-				case reflect.Array:
-					if fieldValue.Type() == typeOfBytes25 {
-						props[fieldName] = wallet.GetAddrFromBytes(fieldValue.Bytes()).String()
-					} else if fieldValue.Type() == typeOfBytes32 {
-						props[fieldName] = hex.EncodeToString(jutil.ByteReverse(fieldValue.Bytes()))
-					} else {
-						props[fieldName] = fieldValue.String()
-					}
-				case reflect.String:
-					props[fieldName] = fieldValue.String()
-				case reflect.Bool:
-					props[fieldName] = fieldValue.Bool()
-				default:
-					switch v := fieldValue.Interface().(type) {
-					case time.Time:
-						props[fieldName] = v.Format(time.RFC3339Nano)
-					case wallet.LockAddr:
-						props[fieldName] = v.String()
-					default:
-						props[fieldName] = fieldValue.String()
-					}
-				}
-			}
-		}
+		props := objectProps(topicItemRequest.Topic, dbClient.Messages[0].Uid, dbClient.Messages[0].Message)
 		topicItemResponse.Item = admin.TopicItem{
 			Topic:   topicItemRequest.Topic,
 			Shard:   topicItemRequest.Shard,
@@ -109,4 +58,64 @@ var itemRoute = admin.Route{
 			return
 		}
 	},
+}
+
+// objectProps deserializes a stored message as the topic's item and renders
+// each field for display: addresses of either width as their string form,
+// 32-byte hashes as reversed hex, times as RFC3339.
+func objectProps(topicName string, uid, message []byte) map[string]interface{} {
+	var props = make(map[string]interface{})
+	for _, topic := range item.GetTopicsSorted() {
+		if topic.GetTopic() != topicName {
+			continue
+		}
+		objType := reflect.ValueOf(topic).Elem().Type()
+		obj := reflect.New(objType).Interface().(db.Object)
+		obj.SetUid(uid)
+		obj.Deserialize(message)
+		elem := reflect.ValueOf(obj).Elem()
+		for i := 0; i < objType.NumField(); i++ {
+			fieldValue := elem.Field(i)
+			fieldName := elem.Type().Field(i).Name
+			switch fieldValue.Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				props[fieldName] = strconv.FormatInt(fieldValue.Int(), 10)
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				props[fieldName] = strconv.FormatUint(fieldValue.Uint(), 10)
+			case reflect.Slice:
+				if fieldValue.Type() == typeOfBytes {
+					if strings.Contains(strings.ToLower(fieldName), "txhash") ||
+						strings.Contains(strings.ToLower(fieldName), "blockhash") {
+						props[fieldName] = hex.EncodeToString(jutil.ByteReverse(fieldValue.Bytes()))
+					} else {
+						props[fieldName] = hex.EncodeToString(fieldValue.Bytes())
+					}
+				} else {
+					props[fieldName] = fieldValue.String()
+				}
+			case reflect.Array:
+				if fieldValue.Type() == typeOfBytes25 {
+					props[fieldName] = wallet.GetAddrFromBytes(fieldValue.Bytes()).String()
+				} else if fieldValue.Type() == typeOfLockAddr {
+					props[fieldName] = fieldValue.Interface().(wallet.LockAddr).String()
+				} else if fieldValue.Type() == typeOfBytes32 {
+					props[fieldName] = hex.EncodeToString(jutil.ByteReverse(fieldValue.Bytes()))
+				} else {
+					props[fieldName] = fieldValue.String()
+				}
+			case reflect.String:
+				props[fieldName] = fieldValue.String()
+			case reflect.Bool:
+				props[fieldName] = fieldValue.Bool()
+			default:
+				switch v := fieldValue.Interface().(type) {
+				case time.Time:
+					props[fieldName] = v.Format(time.RFC3339Nano)
+				default:
+					props[fieldName] = fieldValue.String()
+				}
+			}
+		}
+	}
+	return props
 }
