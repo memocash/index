@@ -5,19 +5,7 @@ import {GetErrorMessage} from "../../components/util/loading";
 import {graphQL} from "../../components/fetch";
 import BlockDetail from "../../components/block-detail";
 
-export default function LockHash() {
-    const router = useRouter()
-    const [block, setBlock] = useState({
-        hash: "",
-        height: 0,
-        timestamp: "",
-        txs: [],
-    })
-    const [lastOffset, setLastOffset] = useState(0)
-    const [offset, setOffset] = useState(0)
-    const [loading, setLoading] = useState(true)
-    const [errorMessage, setErrorMessage] = useState("")
-    const query = `
+const query = `
     query ($hash: Hash!, $start: Uint32) {
         block(hash: $hash) {
             hash
@@ -35,18 +23,25 @@ export default function LockHash() {
         }
     }
     `
-    let lastBlockHash = undefined
+
+export default function LockHash() {
+    const router = useRouter()
+    const [block, setBlock] = useState({
+        hash: "",
+        height: 0,
+        timestamp: "",
+        txs: [],
+    })
+    const [lastOffset, setLastOffset] = useState(0)
+    const [offset, setOffset] = useState(0)
+    const [loading, setLoading] = useState(true)
+    const [errorMessage, setErrorMessage] = useState("")
+    const {hash, start} = router.query
     useEffect(() => {
-        if (!router || !router.query || (router.query.hash === lastBlockHash && router.query.start === lastOffset)) {
+        if (!router.isReady) {
             return
         }
-        const {hash, start} = router.query
-        lastBlockHash = hash
-        if (start) {
-            setLastOffset(parseInt(start))
-        } else {
-            setLastOffset(0)
-        }
+        let ignore = false
         graphQL(query, {
             hash: hash,
             start: start ? start : undefined,
@@ -56,6 +51,9 @@ export default function LockHash() {
             }
             return Promise.reject(res)
         }).then(data => {
+            if (ignore) {
+                return
+            }
             if (data.errors && data.errors.length > 0) {
                 setErrorMessage(GetErrorMessage(data.errors))
                 setLoading(true)
@@ -63,15 +61,22 @@ export default function LockHash() {
             }
             setLoading(false)
             setBlock(data.data.block)
+            setLastOffset(start ? parseInt(start) : 0)
             if (data.data.block.txs && data.data.block.txs.length > 0) {
                 setOffset(data.data.block.txs[data.data.block.txs.length - 1].index + 1)
             }
         }).catch(res => {
+            if (ignore) {
+                return
+            }
             setErrorMessage("error loading block")
             setLoading(true)
             console.log(res)
         })
-    }, [router])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, hash, start])
     return (
         <Page>
             <BlockDetail block={block} lastOffset={lastOffset} offset={offset}

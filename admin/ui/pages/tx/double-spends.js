@@ -38,24 +38,26 @@ function DoubleSpends() {
     const [loading, setLoading] = useState(true)
     const [errorMessage, setErrorMessage] = useState("")
     const [nextStart, setNextStart] = useState("")
-    const [lastStart, setLastStart] = useState("")
     const router = useRouter()
+    const {start} = router.query
     useEffect(() => {
-        if (!router || !router.query || (router.query.start === lastStart)) {
+        if (!router.isReady) {
             return
         }
-        let {start} = router.query
         let variables = {}
         if (start) {
             variables.start = start
         }
-        setLastStart(start)
+        let ignore = false
         graphQL(query, variables).then(res => {
             if (res.ok) {
                 return res.json()
             }
             return Promise.reject(res)
         }).then(data => {
+            if (ignore) {
+                return
+            }
             if (data.errors && data.errors.length > 0) {
                 setErrorMessage(GetErrorMessage(data.errors))
                 setLoading(true)
@@ -67,10 +69,16 @@ function DoubleSpends() {
                 setNextStart(data.data.double_spends[data.data.double_spends.length - 1].timestamp)
             }
         }).catch((err) => {
+            if (ignore) {
+                return
+            }
             setErrorMessage("Double spends graphql error (see console)")
             console.log(err)
         })
-    }, [router])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, start])
     return (
         <Page>
             <div>

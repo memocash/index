@@ -7,7 +7,8 @@
     "dev3001": "next dev -p 3001",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "eslint .",
+    "test:e2e": "node --test test/*.test.cjs"
   },
   "dependencies": {
     "next": "^16.4.5",
@@ -15,7 +16,8 @@
     "react-dom": "^18.2.0"
   },
   "devDependencies": {
-    "eslint": "^10.6.0",
-    "eslint-config-next": "16.2.10"
+    "eslint": "^9.39.5",
+    "eslint-config-next": "16.2.10",
+    "playwright": "^1.65.2"
   }
 }

@@ -10,16 +10,7 @@ import {PreInline} from "../../components/util/pre";
 import {graphQL} from "../../components/fetch";
 import {hexToString} from "../../components/hex";
 
-export default function Hash() {
-    const router = useRouter()
-    const [tx, setTx] = useState({
-        inputs: [],
-        outputs: [],
-        blocks: [],
-    })
-    const [loading, setLoading] = useState(true)
-    const [errorMessage, setErrorMessage] = useState("")
-    const query = `
+const query = `
     query ($hash: Hash!) {
         tx(hash: $hash) {
             hash
@@ -105,13 +96,22 @@ export default function Hash() {
         }
     }
     `
-    let lastHash = undefined
+
+export default function Hash() {
+    const router = useRouter()
+    const [tx, setTx] = useState({
+        inputs: [],
+        outputs: [],
+        blocks: [],
+    })
+    const [loading, setLoading] = useState(true)
+    const [errorMessage, setErrorMessage] = useState("")
+    const {hash} = router.query
     useEffect(() => {
-        if (!router || !router.query || router.query.hash === lastHash) {
+        if (!router.isReady) {
             return
         }
-        const {hash} = router.query
-        lastHash = hash
+        let ignore = false
         graphQL(query, {
             hash: hash,
         }).then(res => {
@@ -120,6 +120,9 @@ export default function Hash() {
             }
             return Promise.reject(res)
         }).then(data => {
+            if (ignore) {
+                return
+            }
             if (data.errors && data.errors.length > 0) {
                 setErrorMessage(GetErrorMessage(data.errors))
                 setLoading(true)
@@ -128,11 +131,17 @@ export default function Hash() {
             setLoading(false)
             setTx(data.data.tx)
         }).catch(res => {
+            if (ignore) {
+                return
+            }
             setErrorMessage("error loading tx")
             setLoading(true)
             console.log(res)
         })
-    }, [router])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, hash])
     let fee = 0
     for (let i = 0; i < tx.inputs.length; i++) {
         if (tx.inputs[i].output) {

@@ -8,21 +8,7 @@ import Link from "next/link";
 import {PreInline} from "../../components/util/pre";
 import {graphQL} from "../../components/fetch";
 
-export default function LockHash() {
-    const router = useRouter()
-    const [address, setAddress] = useState({
-        address: "",
-        balance: 0,
-        txs: [],
-        profile: {
-            name: "",
-            profile: "",
-            pic: "",
-        },
-    })
-    const [loading, setLoading] = useState(true)
-    const [errorMessage, setErrorMessage] = useState("")
-    const query = `
+const query = `
     query ($address: Address!) {
         address(address: $address) {
             address
@@ -60,13 +46,28 @@ export default function LockHash() {
         }
     }
     `
-    let lastAddress = undefined
+
+export default function LockHash() {
+    const router = useRouter()
+    const [address, setAddress] = useState({
+        address: "",
+        balance: 0,
+        txs: [],
+        profile: {
+            name: "",
+            profile: "",
+            pic: "",
+        },
+    })
+    const [loading, setLoading] = useState(true)
+    const [errorMessage, setErrorMessage] = useState("")
+    const {address: addressParam} = router.query
     useEffect(() => {
-        if (!router || !router.query || router.query.address === lastAddress) {
+        if (!router.isReady) {
             return
         }
-        const {address} = router.query
-        lastAddress = address
+        const address = addressParam
+        let ignore = false
         graphQL(query, {
             address: address,
         }).then(res => {
@@ -75,6 +76,9 @@ export default function LockHash() {
             }
             return Promise.reject(res)
         }).then(data => {
+            if (ignore) {
+                return
+            }
             if (data.errors && data.errors.length > 0) {
                 setErrorMessage(GetErrorMessage(data.errors))
                 setLoading(true)
@@ -99,11 +103,17 @@ export default function LockHash() {
             setLoading(false)
             setAddress(data.data.address)
         }).catch(res => {
+            if (ignore) {
+                return
+            }
             setErrorMessage("error loading address")
             setLoading(true)
             console.log(res)
         })
-    }, [router])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, addressParam])
 
     return (
         <Page>

@@ -1,52 +1,36 @@
 import styles from "../styles/Home.module.css";
 import Head from "next/head";
 import Link from 'next/link';
-import {useEffect, useState} from "react";
-import * as config from "./config";
-import {setHost} from "./fetch";
+import {useSyncExternalStore} from "react";
+import {
+    getServerSelect,
+    ServerSelectDev,
+    ServerSelectKey,
+    ServerSelectLive,
+    ServerSelectLiveSv,
+} from "./fetch";
 
-const LocalStorageKey = "server-select"
-const SelectValDev = "dev"
-const SelectValLive = "live"
-const SelectValLiveSv = "live-sv"
+// The selector shows the selection fetch.js read when this page loaded, the
+// same value every request uses. localStorage only exists in the browser, so
+// the server render reads it as unset.
+const subscribeSelect = () => () => {}
+const getServerSnapshot = () => ""
 
 export default function Page(props) {
-    const [selectValue, setSelectValue] = useState("")
-    const [lastHost, setLastHost] = useState("")
-    const setSelect = async (val) => {
-        setSelectValue(val)
-        let host = ""
-        switch (val) {
-            case SelectValDev:
-                host = config.DevHost
-                break;
-            case SelectValLive:
-                host = config.LiveHost
-                break;
-            case SelectValLiveSv:
-                host = config.LiveSvHost
-                break;
-            default:
-                throw "select host value not recognized: " + val
-        }
-        if (lastHost === "" || host !== lastHost) {
-            setHost(host)
-        }
-        if (lastHost !== "" && host !== lastHost) {
-            window.location.reload()
-        }
-        setLastHost(host)
-    }
+    const selectValue = useSyncExternalStore(subscribeSelect, getServerSelect, getServerSnapshot)
 
-    const selectChange = async (e) => {
-        await setSelect(e.target.value)
-        localStorage.setItem(LocalStorageKey, e.target.value)
+    const selectChange = (e) => {
+        const val = e.target.value
+        if (![ServerSelectDev, ServerSelectLive, ServerSelectLiveSv].includes(val)) {
+            throw "select host value not recognized: " + val
+        }
+        if (val === selectValue) {
+            return
+        }
+        // Reload so the page refetches everything from the new server.
+        localStorage.setItem(ServerSelectKey, val)
+        window.location.reload()
     }
-
-    useEffect(() => {
-        const prevSelect = localStorage.getItem(LocalStorageKey)
-        setSelect(prevSelect && prevSelect.length ? prevSelect : SelectValLive)
-    }, [])
 
     return (
         <div className={styles.container}>
@@ -126,9 +110,9 @@ export default function Page(props) {
                         <label htmlFor="server-select">Server:</label>
                         &nbsp;
                         <select id={"server-select"} value={selectValue} onChange={selectChange}>
-                            <option value={SelectValLive}>Live</option>
-                            <option value={SelectValLiveSv}>Live SV</option>
-                            <option value={SelectValDev}>Dev</option>
+                            <option value={ServerSelectLive}>Live</option>
+                            <option value={ServerSelectLiveSv}>Live SV</option>
+                            <option value={ServerSelectDev}>Dev</option>
                         </select>
                     </div>
                 </div>

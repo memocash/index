@@ -6,31 +6,21 @@ import {useEffect, useState} from "react";
 import {getUrl} from "../../../components/fetch";
 
 export default function Topic() {
-    const [topic, setTopic] = useState("")
-    const [shard, setShard] = useState(undefined)
-    const [uid, setUid] = useState(undefined)
     const [item, setItem] = useState({Message: ""})
     const router = useRouter()
-    let lastTopic = undefined
-    let lastUid = undefined
-    let lastShard = undefined
+    const {shard, uid} = router.query
+    const topic = router.query.topic || ""
     useEffect(() => {
-        if (!router || !router.query || (router.query.topic === lastTopic && router.query.shard === lastShard &&
-            router.query.uid === lastUid)) {
+        if (!router.isReady) {
             return
         }
-        lastTopic = router.query.topic
-        lastShard = router.query.shard
-        lastUid = router.query.uid
-        setTopic(router.query.topic)
-        setShard(router.query.shard)
-        setUid(router.query.uid)
+        let ignore = false
         getUrl("/api/topic/item", {
             method: "POST",
             body: JSON.stringify({
-                topic: router.query.topic,
-                shard: router.query.shard,
-                uid: router.query.uid,
+                topic: topic,
+                shard: shard,
+                uid: uid,
             }),
         }).then(res => {
             if (res.ok) {
@@ -38,11 +28,17 @@ export default function Topic() {
             }
             return Promise.reject(res)
         }).then(data => {
+            if (ignore) {
+                return
+            }
             setItem(data.Item)
         }).catch(err => {
             console.log(err)
         })
-    }, [router])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, topic, shard, uid])
     return (
         <Page>
             <div>

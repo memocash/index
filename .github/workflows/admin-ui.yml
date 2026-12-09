@@ -1,0 +1,45 @@
+# Lints, builds and browser-tests the admin UI. Reports a status check only;
+# it blocks merging only if branch protection marks it as required.
+name: admin-ui
+
+on:
+  push:
+    paths:
+      - "admin/ui/**"
+      - ".github/workflows/admin-ui.yml"
+  pull_request:
+    paths:
+      - "admin/ui/**"
+      - ".github/workflows/admin-ui.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  lint-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin/ui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: admin/ui/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
+      - run: npx playwright install --with-deps chromium
+      # Browser tests stub every API call, so they need only the built UI.
+      - name: Browser tests
+        run: |
+          npx next start -p 3105 -H 127.0.0.1 &
+          for i in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:3105/ && break; sleep 1; done
+          npm run test:e2e
+        env:
+          BASE_URL: http://127.0.0.1:3105
+          NEXT_TELEMETRY_DISABLED: 1

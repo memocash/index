@@ -1,6 +1,6 @@
 import styles from '../styles/Home.module.css'
 import Page from "../components/page";
-import {useState} from "react";
+import {useRef, useState} from "react";
 import {graphQL} from "../components/fetch";
 
 const CommonQueries = [
@@ -38,6 +38,9 @@ export default function GraphQL() {
     const [variables, setVariables] = useState("")
     const [result, setResult] = useState("")
     const [error, setError] = useState("")
+    // Identifies the latest run: a slower, earlier run's response is dropped so
+    // it can never replace a newer run's output.
+    const latestRun = useRef(0)
     const selectCommon = (e) => {
         const common = CommonQueries[e.target.value]
         if (!common) {
@@ -48,15 +51,21 @@ export default function GraphQL() {
     }
     const onSubmit = (e) => {
         e.preventDefault()
-        setError("")
-        setResult("")
+        const run = ++latestRun.current
+        const commit = (result, error) => {
+            if (run === latestRun.current) {
+                setResult(result)
+                setError(error)
+            }
+        }
+        commit("", "")
         let parsedVariables = undefined
         const rawVariables = variables.trim()
         if (rawVariables.length) {
             try {
                 parsedVariables = JSON.parse(rawVariables)
             } catch (err) {
-                setError("Error parsing variables JSON: " + err.message)
+                commit("", "Error parsing variables JSON: " + err.message)
                 return
             }
         }
@@ -66,9 +75,9 @@ export default function GraphQL() {
             }
             return Promise.reject(res)
         }).then(data => {
-            setResult(JSON.stringify(data, null, 2))
+            commit(JSON.stringify(data, null, 2), "")
         }).catch(res => {
-            setError("Error running query")
+            commit("", "Error running query")
             console.log(res)
         })
     }

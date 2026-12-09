@@ -7,17 +7,7 @@ import Link from "next/link";
 import {useRouter} from "next/router";
 import {graphQL} from "../../components/fetch";
 
-export default function Block() {
-    const [blocks, setBlocks] = useState([])
-    const [loading, setLoading] = useState(true)
-    const [errorMessage, setErrorMessage] = useState("")
-    const [older, setOlder] = useState(0)
-    const [newer, setNewer] = useState(0)
-    const [hasNewer, setHasNewer] = useState(false)
-    const [hasOlder, setHasOlder] = useState(false)
-    const [lastStart, setLastStart] = useState(null)
-    const router = useRouter()
-    const query = `
+const query = `
     query ($newest: Boolean, $start: Uint32) {
         blocks(newest: $newest, start: $start) {
             hash
@@ -28,17 +18,23 @@ export default function Block() {
         }
     }
     `
+
+export default function Block() {
+    const [blocks, setBlocks] = useState([])
+    const [loading, setLoading] = useState(true)
+    const [errorMessage, setErrorMessage] = useState("")
+    const [older, setOlder] = useState(0)
+    const [newer, setNewer] = useState(0)
+    const [hasNewer, setHasNewer] = useState(false)
+    const [hasOlder, setHasOlder] = useState(false)
+    const router = useRouter()
+    const {start} = router.query
     useEffect(() => {
-        if (!router || !router.query) {
-            return
-        }
-        let {start} = router.query
-        const startKey = start || ""
-        if (startKey === lastStart) {
+        if (!router.isReady) {
             return
         }
         const startInt = parseInt(start) || 0
-        setLastStart(startKey)
+        let ignore = false
         graphQL(query, {
             start: startInt,
             newest: true,
@@ -48,6 +44,9 @@ export default function Block() {
             }
             return Promise.reject(res)
         }).then(data => {
+            if (ignore) {
+                return
+            }
             if (data.errors && data.errors.length > 0) {
                 setErrorMessage(GetErrorMessage(data.errors))
                 setLoading(true)
@@ -65,11 +64,17 @@ export default function Block() {
                 setHasNewer(startInt > 0 && firstHeight + 1 >= startInt)
             }
         }).catch(res => {
+            if (ignore) {
+                return
+            }
             setErrorMessage("error loading blocks")
             setLoading(true)
             console.log(res)
         })
-    }, [router])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, start])
     return (
         <Page>
             <div>

@@ -1,6 +1,6 @@
 import Page from "../../components/page";
 import Pagination from "../../components/util/pagination";
-import {useEffect, useRef, useState} from "react";
+import {useEffect, useState} from "react";
 import Link from 'next/link';
 import styles from '../../styles/list.module.css';
 import homeStyles from "../../styles/Home.module.css";
@@ -8,33 +8,34 @@ import dropdownStyles from '../../styles/dropdown.module.css';
 import {useRouter} from 'next/router';
 
 function List() {
-    const [loading, setLoading] = useState(true)
-    const [allPeers, setAllPeers] = useState([])
-    const [peers, setPeers] = useState([])
-    const [errorMessage, setErrorMessage] = useState("")
-    const [totalPeers, setTotalPeers] = useState(0)
-    const [filterValue, setFilterValue] = useState("all")
+    // The last finished request: which filter it was for, and its peers or error.
+    const [result, setResult] = useState({filter: undefined, peers: [], error: ""})
     const PageLimit = 10
-    const inputPagination = useRef(null)
     const router = useRouter()
+    // The filter and page live in the URL (?filter=, ?page=), so reloads, links
+    // and Back/Forward all show the matching rows. The page is clamped to the
+    // current result.
+    const filterValue = router.query.filter || "all"
+    // Only the active filter's own result is shown: until it arrives the page is
+    // loading, so rows or errors from another filter never show under this one.
+    const current = result.filter === filterValue
+    const allPeers = current ? result.peers : []
+    const totalPages = Math.max(1, Math.ceil(allPeers.length / PageLimit))
+    const currentPage = Math.min(Math.max(parseInt(router.query.page) || 1, 1), totalPages)
+    const peers = allPeers.slice((currentPage - 1) * PageLimit, currentPage * PageLimit)
+
+    const setFilterValue = (filter) => {
+        router.push({
+            pathname: window.location.pathname,
+            query: filter === "all" ? {} : {filter: filter},
+        })
+    }
 
     useEffect(() => {
-        const urlSearchParams = new URLSearchParams(window.location.search)
-        const params = Object.fromEntries(urlSearchParams.entries())
-        if (params.filter) {
-            setFilterValue(params.filter)
+        if (!router.isReady) {
+            return
         }
-        if (params.page) {
-            if (inputPagination.current) {
-                console.log("gotoPage: " + params.page)
-                inputPagination.current.gotoPage(parseInt(params.page))
-            } else {
-                console.log(inputPagination)
-            }
-        }
-    }, [])
-
-    useEffect(() => {
+        let ignore = false
         fetch("/api/peers", {
             method: "POST",
             body: JSON.stringify({
@@ -46,30 +47,41 @@ function List() {
             }
             return Promise.reject(res)
         }).then(data => {
-            setAllPeers(data.Peers)
-            setTotalPeers(data.Peers.length)
-            setPagePeers(0, data.Peers)
-            setLoading(false)
-        }).catch(res => {
-            res.text().then(msg => {
-                setErrorMessage(<>Code: {res.status}<br/>Message: {msg}</>)
+            if (ignore) {
+                return
+            }
+            setResult({filter: filterValue, peers: data.Peers || [], error: ""})
+        }).catch(err => {
+            // A rejected Response is an HTTP error; anything else (a network
+            // failure, bad JSON) is reported by its message.
+            // If the error body itself fails to arrive, report the status alone.
+            const message = err instanceof Response ?
+                err.text().then(
+                    msg => <>Code: {err.status}<br/>Message: {msg}</>,
+                    () => <>Code: {err.status}</>) :
+                Promise.resolve(String(err))
+            message.then(error => {
+                if (ignore) {
+                    return
+                }
+                setResult({filter: filterValue, peers: [], error: error})
             })
         })
-    }, [filterValue])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, filterValue])
 
-    const onPageChanged = (data) => {
-        const {currentPage} = data
+    const onPageChanged = (page) => {
+        if (page === currentPage) {
+            return
+        }
         let searchParams = new URLSearchParams(window.location.search);
-        searchParams.set("page", currentPage)
+        searchParams.set("page", page)
         router.push({
             pathname: window.location.pathname,
             search: searchParams.toString(),
         })
-        setPagePeers((currentPage - 1) * PageLimit, allPeers)
-    }
-
-    const setPagePeers = (offset, tempAllPeers) => {
-        setPeers(tempAllPeers.slice(offset, offset + PageLimit))
     }
 
     return (
@@ -86,9 +98,9 @@ function List() {
                         <option value={"successes"}>Successes</option>
                     </select>
                 </div>
-                {loading ?
-                    <>{!!errorMessage ?
-                        <>Error: {errorMessage}</>
+                {!current || result.error ?
+                    <>{current ?
+                        <>Error: {result.error}</>
                         :
                         <>Loading...</>
                     }</>
@@ -109,8 +121,8 @@ function List() {
                                 </li>
                             ))}
                         </ul>
-                        <Pagination ref={inputPagination} totalRecords={totalPeers} pageLimit={PageLimit}
-                                    pageNeighbours={1} onPageChanged={onPageChanged}/>
+                        <Pagination totalRecords={allPeers.length} pageLimit={PageLimit} pageNeighbours={1}
+                                    currentPage={currentPage} onPageChanged={onPageChanged}/>
                     </div>
                 }
             </div>

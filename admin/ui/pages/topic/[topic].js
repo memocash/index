@@ -6,41 +6,37 @@ import {useEffect, useRef, useState} from "react";
 import {getUrl} from "../../components/fetch";
 
 export default function Topic() {
-    const [topic, setTopic] = useState("")
     const startRef = useRef()
     const shardRef = useRef()
     const [topicData, setTopicData] = useState({
         Items: [],
     })
     const router = useRouter()
-    let lastTopic = undefined
-    let lastShard = undefined
-    let lastStart = undefined
+    const {start, shard} = router.query
+    const topic = router.query.topic || ""
+    // Bumped when Update is submitted for the query already shown, so the same
+    // query is fetched again (to retry a failure or refresh).
+    const [refresh, setRefresh] = useState(0)
     useEffect(() => {
-        if (!router || !router.query || (router.query.topic === lastTopic && router.query.shard === lastShard &&
-            router.query.start === lastStart)) {
+        if (!router.isReady) {
             return
         }
-        lastTopic = router.query.topic
-        lastShard = router.query.shard
-        lastStart = router.query.start
-        setTopic(router.query.topic)
-        if (router.query.start && router.query.start.length) {
-            startRef.current.value = router.query.start
+        if (start && start.length) {
+            startRef.current.value = start
         }
-        if (router.query.shard && router.query.shard.length) {
-            shardRef.current.value = router.query.shard
+        if (shard && shard.length) {
+            shardRef.current.value = shard
         }
+        // An empty or missing shard means all shards (-1). An empty string
+        // would reach the admin server as shard 0.
         let data = {
-            topic: router.query.topic,
-            shard: router.query.shard,
+            topic: topic,
+            shard: shard && shard.length ? shard : -1,
         }
-        if (data.shard === undefined) {
-            data.shard = -1
+        if (start !== undefined) {
+            data.start = start
         }
-        if (router.query.start !== undefined) {
-            data.start = router.query.start
-        }
+        let ignore = false
         getUrl("/api/topic/view", {
             method: "POST",
             body: JSON.stringify(data),
@@ -50,11 +46,17 @@ export default function Topic() {
             }
             return Promise.reject(res)
         }).then(data => {
+            if (ignore) {
+                return
+            }
             setTopicData(data)
         }).catch(err => {
             console.log(err)
         })
-    }, [router])
+        return () => {
+            ignore = true
+        }
+    }, [router.isReady, topic, shard, start, refresh])
     const formSubmit = (e) => {
         e.preventDefault()
         let query = {}
@@ -63,6 +65,13 @@ export default function Topic() {
         }
         if (shardRef.current.value.length) {
             query.shard = shardRef.current.value
+        }
+        // An unchanged query would leave the URL, and so the fetch effect's
+        // inputs, the same: refetch it directly instead.
+        if ((query.start || undefined) === (start || undefined) &&
+            (query.shard || undefined) === (shard || undefined)) {
+            setRefresh(n => n + 1)
+            return
         }
         router.push({
             pathname: "/topic/" + topic,
