@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/memocash/index/ref/bitcoin/tx/cashtoken"
 	"github.com/memocash/index/ref/bitcoin/wallet"
 )
 
@@ -48,5 +49,32 @@ func TestLockAddrZeroHashP2sh32(t *testing.T) {
 	var zeroAddr wallet.Addr
 	if zeroAddr.LockAddr().IsP2SH32() || !bytes.Equal(zeroAddr.LockAddr().Bytes(), make([]byte, 25)) {
 		t.Fatalf("legacy zero address misclassified")
+	}
+}
+
+// A well-formed CashTokens prefix is dropped before the lock script is
+// resolved, for every address kind; a malformed one resolves to no address.
+func TestLockAddrFromTokenLockScript(t *testing.T) {
+	hash20, hash32 := bytes.Repeat([]byte{0x11}, 20), bytes.Repeat([]byte{0x22}, 32)
+	prefix := cashtoken.Encode(cashtoken.Token{Category: [32]byte{1}, HasNft: true, Commitment: []byte{1, 2, 3}, Amount: 1000})
+	for name, lockScript := range map[string][]byte{
+		"p2pkh":  append(append([]byte{0x76, 0xa9, 0x14}, hash20...), 0x88, 0xac),
+		"p2sh20": append(append([]byte{0xa9, 0x14}, hash20...), 0x87),
+		"p2sh32": append(append([]byte{0xaa, 0x20}, hash32...), 0x87),
+	} {
+		plain, err := wallet.GetLockAddrFromLockScript(lockScript)
+		if err != nil {
+			t.Fatalf("%s: error resolving plain lock script; %v", name, err)
+		}
+		token, err := wallet.GetLockAddrFromLockScript(append(append([]byte{}, prefix...), lockScript...))
+		if err != nil || token != plain {
+			t.Errorf("%s: token lock script resolved to %s (%v), want %s", name, token, err, plain)
+		}
+		if token.IsP2SH32() != (name == "p2sh32") {
+			t.Errorf("%s: token lock script resolved to the wrong kind: %s", name, token)
+		}
+		if _, err := wallet.GetLockAddrFromLockScript(append(append([]byte{}, prefix[:10]...), lockScript...)); err == nil {
+			t.Errorf("%s: expected a malformed token prefix to resolve to no address", name)
+		}
 	}
 }

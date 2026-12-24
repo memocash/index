@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/jchavannes/btcutil/base58"
+	"github.com/memocash/index/ref/bitcoin/tx/cashtoken"
 )
 
 // LockAddr is the address a lock script pays to, in either of the index's
@@ -151,8 +152,12 @@ func GetLockAddrFromString(addrString string) (LockAddr, error) {
 }
 
 // GetLockAddrFromLockScript resolves a lock script of any supported kind:
-// P2PKH, P2SH20 or P2SH32.
+// P2PKH, P2SH20 or P2SH32. A well-formed CashTokens prefix is dropped first,
+// so a token-carrying output resolves to the same address as the plain
+// output it wraps (most P2SH32 outputs on chain carry tokens). A malformed
+// prefix is left in place and the script resolves to no address.
 func GetLockAddrFromLockScript(lockScript []byte) (LockAddr, error) {
+	lockScript = cashtoken.StripPrefix(lockScript)
 	if addr, err := GetAddrFromLockScript(lockScript); err == nil {
 		return addr.LockAddr(), nil
 	}
