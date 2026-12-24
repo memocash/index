@@ -1,6 +1,8 @@
 package maint
 
 import (
+	"time"
+
 	"github.com/spf13/cobra"
 )
 
@@ -28,6 +30,11 @@ func GetCommand() *cobra.Command {
 	populateP2sh32Cmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
 	populateP2sh32Cmd.Flags().Bool(FlagRemoveStrays, false, "Remove stray P2SH20 rows of P2SH32 spends instead of writing rows")
 	populateP2sh32Cmd.Flags().Bool(FlagDryRun, false, "Only count; write, remove and checkpoint nothing")
+	auditAddrCmd.Flags().Int64(FlagStart, -1, "Start height; default resumes after the last completed height")
+	auditAddrCmd.Flags().Int64(FlagEnd, -1, "End height, inclusive; default is the tip")
+	auditAddrCmd.Flags().Duration(FlagGrace, 10*time.Minute, "Do not judge rows of txs seen more recently than this")
+	auditAddrCmd.Flags().Bool(FlagDryRun, false, "Report only; write no rows and do not move the checkpoint")
+	auditAddrCmd.Flags().Bool(FlagP2pkh, false, "Also audit P2PKH rows")
 	backfillCmd.Flags().Int64(FlagStart, 0, "Start height (required)")
 	backfillCmd.Flags().Int64(FlagEnd, 0, "End height (required)")
 	backfillCmd.MarkFlagRequired(FlagStart)
@@ -59,6 +66,7 @@ func GetCommand() *cobra.Command {
 		populateAddrOutputsCmd,
 		populateAddrInputsCmd,
 		populateP2sh32Cmd,
+		auditAddrCmd,
 		populateSeenPostsCmd,
 		populateLinkRequestParentsCmd,
 		doubleSpendCmd,

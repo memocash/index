@@ -265,6 +265,7 @@ func (s *p2sh32State) run() error {
 		s.runSubscription,
 		s.runMemo,
 		s.runBackfill,
+		s.runAudit,
 		s.runPopulateAddr,
 		s.runDuplicateRows,
 		s.runRegistrationAck,
@@ -1377,6 +1378,492 @@ func (s *p2sh32State) runBackfillMatchesLive() error {
 		if len(seenTxs) != 2 || seenTxs[0].TxHash == seenTxs[1].TxHash {
 			return fmt.Errorf("error history of the live-saved p2sh32 address %d changed under the backfill: %+v", n, seenTxs)
 		}
+	}
+	return nil
+}
+
+// saveBlock saves txs as a confirmed block at a height, seen at the given
+// time, so the audit (which walks blocks by height) reaches them.
+func (s *p2sh32State) saveBlock(height int64, seen time.Time, txs ...*wire.MsgTx) error {
+	header := wire.BlockHeader{Timestamp: seen, Nonce: uint32(height)}
+	block := dbi.WireBlockToBlock(memo.GetBlockFromTxs(txs, &header))
+	if err := s.txSaver.SaveTxs(s.ctx, block); err != nil {
+		return fmt.Errorf("error saving block txs; %w", err)
+	}
+	if err := db.Save([]db.Object{&chain.HeightBlock{Height: height, BlockHash: header.BlockHash()}}); err != nil {
+		return fmt.Errorf("error saving height block; %w", err)
+	}
+	return nil
+}
+
+// runAudit: the address audit finds nothing on rows the saver wrote; a row
+// that is missing is reported once with which save should have written it,
+// and written back with the saver's key. Rows too recent to judge, and rows
+// dated by another of their tx's seen times, are not findings.
+func (s *p2sh32State) runAudit() error {
+	// Seen well in the past, a minute apart per block.
+	base := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	seenAt := func(height int64) time.Time { return base.Add(time.Duration(height) * time.Minute) }
+	redeemA, redeemB, redeemC := redeemScript(30), redeemScript(31), redeemScript(32)
+	parentA := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemA)))
+	childA := spendAll(redeemA, s.changeOut(), outPoint(parentA, 0))
+	parentB := s.fundTx(wire.NewTxOut(5000, lockP2sh20(redeemB)))
+	childB := spendAll(redeemB, s.changeOut(), outPoint(parentB, 0))
+	// Confirmed, and so seen, before the output it spends.
+	parentC := s.fundTx(wire.NewTxOut(5000, tokenLock(lockP2sh32(redeemC))))
+	childC := spendAll(redeemC, s.changeOut(), outPoint(parentC, 0))
+	for _, blk := range []struct {
+		height int64
+		txs    []*wire.MsgTx
+	}{{1, []*wire.MsgTx{parentA, parentB}}, {2, []*wire.MsgTx{childA, childB}}, {3, []*wire.MsgTx{childC}},
+		{4, []*wire.MsgTx{parentC}}} {
+		if err := s.saveBlock(blk.height, seenAt(blk.height), blk.txs...); err != nil {
+			return err
+		}
+	}
+	expectAll := func(when string) error {
+		for _, want := range []struct {
+			address wallet.LockAddr
+			txs     []*wire.MsgTx
+		}{{p2sh32Of(redeemA), []*wire.MsgTx{parentA, childA}}, {p2sh20Of(redeemB), []*wire.MsgTx{parentB, childB}},
+			{p2sh32Of(redeemC), []*wire.MsgTx{parentC, childC}}} {
+			if err := s.expectHistory("audited address "+when, want.address, want.txs...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := expectAll("as saved"); err != nil {
+		return err
+	}
+	runTo := func(start, end int64, dryRun bool, grace time.Duration, p2pkh bool) (*act_maint.AuditAddr, error) {
+		audit := act_maint.NewAuditAddr(s.ctx)
+		audit.DryRun, audit.Grace, audit.IncludeP2pkh = dryRun, grace, p2pkh
+		if err := audit.Audit(start, end); err != nil {
+			return nil, fmt.Errorf("error running addr audit (start %d, end %d, dry run %t, grace %s, p2pkh %t); %w",
+				start, end, dryRun, grace, p2pkh, err)
+		}
+		return audit, nil
+	}
+	run := func(start int64, dryRun bool, grace time.Duration) (*act_maint.AuditAddr, error) {
+		return runTo(start, -1, dryRun, grace, false)
+	}
+	clean, err := run(1, false, 0)
+	if err != nil {
+		return err
+	}
+	if len(clean.Findings) != 0 || clean.Blocks != 4 || clean.Txs != 6 || clean.Rows == 0 || clean.Unseen != 0 {
+		return fmt.Errorf("error audit of rows the saver wrote: %s; findings %v", clean.Summary(), clean.Findings)
+	}
+	log.Printf("✓ audit finds nothing on rows the saver wrote (%s)\n", clean.Summary())
+
+	// Remove a spend seen after its output, an output row, and a spend seen
+	// before its output.
+	row := func(address wallet.LockAddr, tx *wire.MsgTx, height int64) *addr.SeenTx {
+		return &addr.SeenTx{Addr: address, Seen: seenAt(height), TxHash: tx.TxHash()}
+	}
+	removed := []db.Object{row(p2sh32Of(redeemA), childA, 2), row(p2sh20Of(redeemB), parentB, 1), row(p2sh32Of(redeemC), childC, 3)}
+	if err := db.Remove(removed); err != nil {
+		return fmt.Errorf("error removing rows for audit; %w", err)
+	}
+	if err := s.expectHistory("address with its spend row removed", p2sh32Of(redeemA), parentA); err != nil {
+		return err
+	}
+	dry, err := run(1, true, 0)
+	if err != nil {
+		return err
+	}
+	if len(dry.Findings) != 3 || dry.Fixed != 0 {
+		return fmt.Errorf("error audit dry run: %s; findings %v, want 3 findings and nothing fixed", dry.Summary(), dry.Findings)
+	}
+	for _, want := range []struct {
+		address wallet.LockAddr
+		tx      *wire.MsgTx
+		cause   string
+	}{
+		{p2sh32Of(redeemA), childA, "child side"},
+		{p2sh20Of(redeemB), parentB, "own address save"},
+		{p2sh32Of(redeemC), childC, "parent side"},
+	} {
+		var matched bool
+		for _, finding := range dry.Findings {
+			if finding.Row.Addr != want.address || finding.Row.TxHash != [32]byte(want.tx.TxHash()) {
+				continue
+			}
+			matched = true
+			if !strings.Contains(finding.Cause(), want.cause) || !strings.Contains(finding.String(), want.address.String()) ||
+				!strings.Contains(finding.String(), want.tx.TxHash().String()) || finding.TxSeenRows != 1 {
+				return fmt.Errorf("error audit finding does not identify the row or its cause (%s): %s", want.cause, finding)
+			}
+		}
+		if !matched {
+			return fmt.Errorf("error audit did not report the missing row %s %s: %v", want.address, want.tx.TxHash(), dry.Findings)
+		}
+	}
+	if err := s.expectHistory("address after an audit dry run", p2sh32Of(redeemA), parentA); err != nil {
+		return err
+	}
+	// Too recent to judge: nothing reported, nothing written.
+	graced, err := run(1, false, 24*time.Hour)
+	if err != nil {
+		return err
+	}
+	if len(graced.Findings) != 0 || graced.Recent != 3 || graced.Fixed != 0 {
+		return fmt.Errorf("error audit within the grace period: %s; findings %v", graced.Summary(), graced.Findings)
+	}
+	// A resumed run: starts from the beginning the first time, fixes, and
+	// records how far it got.
+	fix, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if len(fix.Findings) != 3 || fix.Fixed != 3 {
+		return fmt.Errorf("error audit fixing run: %s; findings %v, want 3 found and fixed", fix.Summary(), fix.Findings)
+	}
+	if err := expectAll("after the audit wrote the missing rows"); err != nil {
+		return err
+	}
+	log.Printf("✓ audit reports each missing row once with its cause, writes it back with the saver's key, " +
+		"and holds off within the grace period\n")
+	again, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if len(again.Findings) != 0 || again.Blocks != 0 {
+		return fmt.Errorf("error resumed audit with nothing new: %s; want no blocks and no findings", again.Summary())
+	}
+	// A new block with a missing row that is too recent: the checkpoint must
+	// not pass it, so the next run still checks it.
+	redeemD := redeemScript(33)
+	parentD := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemD)))
+	if err := s.saveBlock(5, seenAt(5), parentD); err != nil {
+		return err
+	}
+	if err := db.Remove([]db.Object{row(p2sh32Of(redeemD), parentD, 5)}); err != nil {
+		return fmt.Errorf("error removing row for audit; %w", err)
+	}
+	waiting, err := run(-1, false, 24*time.Hour)
+	if err != nil {
+		return err
+	}
+	if waiting.Blocks != 1 || waiting.Recent != 1 || len(waiting.Findings) != 0 {
+		return fmt.Errorf("error resumed audit of a too recent block: %s", waiting.Summary())
+	}
+	later, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if later.Blocks != 1 || len(later.Findings) != 1 || later.Fixed != 1 {
+		return fmt.Errorf("error resumed audit after the grace period: %s; want the held-back block checked and fixed", later.Summary())
+	}
+	if err := s.expectHistory("address fixed after its grace period", p2sh32Of(redeemD), parentD); err != nil {
+		return err
+	}
+	log.Printf("✓ resumed audit checks only new blocks and does not move past rows it could not judge yet\n")
+	// A tx with a second, earlier seen row: its rows are keyed by the other
+	// seen time, which is not a missing row.
+	if err := db.Save([]db.Object{&chain.TxSeen{TxHash: childB.TxHash(), Timestamp: seenAt(2).Add(-time.Second)}}); err != nil {
+		return fmt.Errorf("error saving second seen row; %w", err)
+	}
+	redated, err := run(1, true, 0)
+	if err != nil {
+		return err
+	}
+	if len(redated.Findings) != 0 || redated.Redated == 0 {
+		return fmt.Errorf("error audit of a tx with two seen rows: %s; findings %v", redated.Summary(), redated.Findings)
+	}
+	log.Printf("✓ audit accepts a row dated by another of its tx's seen times\n")
+
+	// A confirmed tx with more outputs than one read returns, whose last
+	// output's row is missing, then another block: the audit must read the
+	// whole tx, repair the row and carry on to the next block.
+	redeemBig, redeemNext := redeemScript(35), redeemScript(36)
+	bigTx := s.fundTx(s.changeOut())
+	for len(bigTx.TxOut) < client.HugeLimit {
+		bigTx.AddTxOut(s.changeOut())
+	}
+	bigTx.AddTxOut(wire.NewTxOut(4000, lockP2sh32(redeemBig)))
+	nextTx := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemNext)))
+	if err := s.saveBlock(6, seenAt(6), bigTx); err != nil {
+		return err
+	}
+	if err := s.saveBlock(7, seenAt(7), nextTx); err != nil {
+		return err
+	}
+	if err := db.Remove([]db.Object{row(p2sh32Of(redeemBig), bigTx, 6), row(p2sh32Of(redeemNext), nextTx, 7)}); err != nil {
+		return fmt.Errorf("error removing rows for audit; %w", err)
+	}
+	big, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if big.Blocks != 2 || len(big.Findings) != 2 || big.Fixed != 2 {
+		return fmt.Errorf("error audit past a tx over the read cap: %s; findings %v", big.Summary(), big.Findings)
+	}
+	if err := s.expectHistory("last output of a tx over the read cap", p2sh32Of(redeemBig), bigTx); err != nil {
+		return err
+	}
+	if err := s.expectHistory("block after a tx over the read cap", p2sh32Of(redeemNext), nextTx); err != nil {
+		return err
+	}
+	log.Printf("✓ audit reads a tx with more outputs than one read returns in full and goes on past it\n")
+
+	// An end beyond the tip must not checkpoint heights that have no block
+	// yet: a block arriving later is still audited.
+	beyond, err := runTo(-1, 20, false, 0, false)
+	if err != nil {
+		return err
+	}
+	if beyond.Blocks != 0 || beyond.Gaps != 0 {
+		return fmt.Errorf("error resumed audit with an end beyond the tip: %s", beyond.Summary())
+	}
+	lateTx := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemScript(37))))
+	if err := s.saveBlock(8, seenAt(8), lateTx); err != nil {
+		return err
+	}
+	arrived, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if arrived.Blocks != 1 || arrived.Txs != 1 {
+		return fmt.Errorf("error resumed audit after a block arrived past an earlier end: %s; want that block checked", arrived.Summary())
+	}
+	log.Printf("✓ audit never checkpoints past the tip: a block arriving later is checked\n")
+
+	// Chain rows missing: a tx that cannot be read back whole cannot be
+	// audited. The audit must say so and must not checkpoint past it, so the
+	// history is checked once the data is back. Three blocks: a missing
+	// first output (with its history row gone too), a missing input, and a
+	// missing last output.
+	redeemLost := redeemScript(39)
+	lostOutput := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemLost)), s.changeOut())
+	lostInput := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemScript(41))))
+	lostTail := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemScript(42))), s.changeOut())
+	for i, tx := range []*wire.MsgTx{lostOutput, lostInput, lostTail} {
+		if err := s.saveBlock(int64(9+i), seenAt(int64(9+i)), tx); err != nil {
+			return err
+		}
+	}
+	lostRows := []db.Object{
+		&chain.TxOutput{TxHash: lostOutput.TxHash(), Index: 0, Value: 5000, LockScript: lostOutput.TxOut[0].PkScript},
+		&chain.TxInput{TxHash: lostInput.TxHash(), Index: 0, PrevHash: lostInput.TxIn[0].PreviousOutPoint.Hash,
+			PrevIndex: lostInput.TxIn[0].PreviousOutPoint.Index, Sequence: lostInput.TxIn[0].Sequence},
+		&chain.TxOutput{TxHash: lostTail.TxHash(), Index: 1, Value: lostTail.TxOut[1].Value, LockScript: lostTail.TxOut[1].PkScript},
+	}
+	if err := db.Remove(append([]db.Object{row(p2sh32Of(redeemLost), lostOutput, 9)}, lostRows...)); err != nil {
+		return fmt.Errorf("error removing chain rows for audit; %w", err)
+	}
+	{
+		// The reviewer's check, on the first of them: an explicit range.
+		a := act_maint.NewAuditAddr(s.ctx)
+		if err := a.Audit(9, 9); err == nil && a.Gaps == 0 && len(a.Findings) == 0 && a.Incomplete == 0 {
+			return fmt.Errorf("incomplete block passed audit: %s", a.Summary())
+		}
+	}
+	for i := 0; i < 2; i++ {
+		incomplete, err := run(-1, false, 0)
+		if err != nil {
+			return err
+		}
+		if incomplete.Incomplete != 3 || incomplete.Blocks != 3 || len(incomplete.Findings) != 0 {
+			return fmt.Errorf("error resumed audit over txs with missing chain rows (run %d): %s; want 3 blocks seen, 3 txs "+
+				"reported incomplete, each time", i, incomplete.Summary())
+		}
+	}
+	if err := db.Save(lostRows); err != nil {
+		return fmt.Errorf("error restoring chain rows for audit; %w", err)
+	}
+	restored, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if restored.Incomplete != 0 || restored.Blocks != 3 || len(restored.Findings) != 1 || restored.Fixed != 1 {
+		return fmt.Errorf("error resumed audit after the chain rows were restored: %s; findings %v, want the 3 blocks "+
+			"checked and the one missing history row found and fixed", restored.Summary(), restored.Findings)
+	}
+	if err := s.expectHistory("history of a tx whose chain rows were restored", p2sh32Of(redeemLost), lostOutput); err != nil {
+		return err
+	}
+	log.Printf("✓ audit reports txs it cannot read back whole, holds its checkpoint before them, and audits them once restored\n")
+
+	// A block's list of txs missing an entry: the tx was never looked at, so
+	// the block is not audited and the checkpoint stays before it. Three
+	// blocks of three txs, missing their first, a middle and their last
+	// entry; the last can only be seen from the block's recorded tx count.
+	var listed [3][]*wire.MsgTx
+	var lostEntries []db.Object
+	for i := range listed {
+		height := int64(12 + i)
+		for j := 0; j < 3; j++ {
+			listed[i] = append(listed[i], s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemScript(50+byte(i*3+j))))))
+		}
+		if err := s.saveBlock(height, seenAt(height), listed[i]...); err != nil {
+			return err
+		}
+		heightBlock, err := chain.GetHeightBlockSingle(s.ctx, height)
+		if err != nil {
+			return fmt.Errorf("error getting height block for audit; %w", err)
+		}
+		// Only the last has a recorded count: a missing first or middle
+		// entry must be seen from the indexes alone.
+		if i == 2 {
+			if err := db.Save([]db.Object{&chain.BlockInfo{BlockHash: heightBlock.BlockHash, TxCount: 3}}); err != nil {
+				return fmt.Errorf("error saving block info for audit; %w", err)
+			}
+		}
+		lostEntries = append(lostEntries, &chain.BlockTx{BlockHash: heightBlock.BlockHash, Index: uint32(i), TxHash: listed[i][i].TxHash()})
+	}
+	// The history row of the first block's unlisted tx is missing too.
+	unlistedRow := row(p2sh32Of(redeemScript(50)), listed[0][0], 12)
+	if err := db.Remove(append([]db.Object{unlistedRow}, lostEntries...)); err != nil {
+		return fmt.Errorf("error removing block txs for audit; %w", err)
+	}
+	{
+		// The reviewer's check, on the first of them.
+		a := act_maint.NewAuditAddr(s.ctx)
+		if err := a.Audit(12, 12); err == nil && a.Incomplete == 0 && a.IncompleteBlocks == 0 && a.Gaps == 0 && len(a.Findings) == 0 {
+			return fmt.Errorf("missing block member passed: %s", a.Summary())
+		}
+	}
+	for i := 0; i < 2; i++ {
+		unlisted, err := run(-1, false, 0)
+		if err != nil {
+			return err
+		}
+		if unlisted.IncompleteBlocks != 3 || unlisted.Blocks != 3 || len(unlisted.Findings) != 0 {
+			return fmt.Errorf("error resumed audit over blocks with unlisted txs (run %d): %s; want 3 blocks seen and reported "+
+				"incomplete, each time", i, unlisted.Summary())
+		}
+	}
+	if err := db.Save(lostEntries); err != nil {
+		return fmt.Errorf("error restoring block txs for audit; %w", err)
+	}
+	relisted, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if relisted.IncompleteBlocks != 0 || relisted.Blocks != 3 || relisted.Txs != 9 || len(relisted.Findings) != 1 || relisted.Fixed != 1 {
+		return fmt.Errorf("error resumed audit after the block txs were restored: %s; findings %v, want the 3 blocks checked "+
+			"and the one missing history row found and fixed", relisted.Summary(), relisted.Findings)
+	}
+	// A block whose list names one tx twice in place of another: every index
+	// is there and the count is right, but one tx is not in the list.
+	redeemDup := redeemScript(60)
+	dupMissing := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemDup)))
+	dupOther := s.fundTx(s.changeOut())
+	if err := s.saveBlock(15, seenAt(15), dupMissing, dupOther); err != nil {
+		return err
+	}
+	dupBlock, err := chain.GetHeightBlockSingle(s.ctx, 15)
+	if err != nil {
+		return fmt.Errorf("error getting height block for audit; %w", err)
+	}
+	if err := db.Remove([]db.Object{row(p2sh32Of(redeemDup), dupMissing, 15)}); err != nil {
+		return fmt.Errorf("error removing row for audit; %w", err)
+	}
+	if err := db.Save([]db.Object{
+		&chain.BlockInfo{BlockHash: dupBlock.BlockHash, TxCount: 2},
+		&chain.BlockTx{BlockHash: dupBlock.BlockHash, Index: 0, TxHash: dupOther.TxHash()},
+	}); err != nil {
+		return fmt.Errorf("error saving duplicate block tx for audit; %w", err)
+	}
+	{
+		// The reviewer's check.
+		a := act_maint.NewAuditAddr(s.ctx)
+		if err := a.Audit(15, 15); err == nil && a.IncompleteBlocks == 0 && a.Incomplete == 0 && len(a.Findings) == 0 {
+			return fmt.Errorf("duplicate block member passed: %s", a.Summary())
+		}
+	}
+	for i := 0; i < 2; i++ {
+		duplicated, err := run(-1, false, 0)
+		if err != nil {
+			return err
+		}
+		if duplicated.IncompleteBlocks != 1 || duplicated.Blocks != 1 || len(duplicated.Findings) != 0 {
+			return fmt.Errorf("error resumed audit over a block listing a tx twice (run %d): %s; want it reported each time",
+				i, duplicated.Summary())
+		}
+	}
+	if err := db.Save([]db.Object{&chain.BlockTx{BlockHash: dupBlock.BlockHash, Index: 0, TxHash: dupMissing.TxHash()}}); err != nil {
+		return fmt.Errorf("error restoring block tx for audit; %w", err)
+	}
+	undup, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if undup.IncompleteBlocks != 0 || undup.Blocks != 1 || undup.Txs != 2 || len(undup.Findings) != 1 || undup.Fixed != 1 {
+		return fmt.Errorf("error resumed audit after the block's list was restored: %s; findings %v, want the omitted tx's "+
+			"history row found and fixed", undup.Summary(), undup.Findings)
+	}
+	if err := s.expectHistory("history of a tx restored to its block's list", p2sh32Of(redeemDup), dupMissing); err != nil {
+		return err
+	}
+	log.Printf("✓ audit reports a block whose list of txs is not whole, holds its checkpoint before it, and audits it once restored\n")
+
+	// Coverage has its own progress. A P2PKH row missing from a block the
+	// P2SH-only audit already passed is outside that audit, and is found by
+	// the first resumed run that includes P2PKH rows.
+	changeAddr := wallet.GetAddrFromPkHash(test_tx.Address2pkHash).LockAddr()
+	changeRow := row(changeAddr, childA, 2)
+	if err := db.Remove([]db.Object{changeRow}); err != nil {
+		return fmt.Errorf("error removing p2pkh row for audit; %w", err)
+	}
+	p2shOnly, err := run(-1, false, 0)
+	if err != nil {
+		return err
+	}
+	if len(p2shOnly.Findings) != 0 || p2shOnly.Blocks != 0 {
+		return fmt.Errorf("error p2sh-only resumed audit with a p2pkh row missing: %s; findings %v", p2shOnly.Summary(), p2shOnly.Findings)
+	}
+	full, err := runTo(-1, -1, false, 0, true)
+	if err != nil {
+		return err
+	}
+	if full.Blocks != 15 || len(full.Findings) != 1 || full.Findings[0].Row.Addr != changeAddr ||
+		full.Findings[0].Row.TxHash != [32]byte(childA.TxHash()) || full.Fixed != 1 {
+		return fmt.Errorf("error first resumed audit including p2pkh rows: %s; findings %v, want all 15 blocks and the one missing row",
+			full.Summary(), full.Findings)
+	}
+	if existing, err := addr.GetExistingSeenTxs(s.ctx, []*addr.SeenTx{changeRow}); err != nil || len(existing) != 1 {
+		return fmt.Errorf("error p2pkh row not written back by the audit: %v %v", existing, err)
+	}
+	fullAgain, err := runTo(-1, -1, false, 0, true)
+	if err != nil {
+		return err
+	}
+	if fullAgain.Blocks != 0 || len(fullAgain.Findings) != 0 {
+		return fmt.Errorf("error second resumed audit including p2pkh rows: %s", fullAgain.Summary())
+	}
+	log.Printf("✓ p2sh-only and full audits keep separate progress\n")
+
+	// A height below the tip with no block: reported, and the checkpoint
+	// stays before it however often the audit runs. Last, since the gap
+	// stays in the index.
+	gapTx := s.fundTx(wire.NewTxOut(5000, lockP2sh32(redeemScript(38))))
+	if err := s.saveBlock(17, seenAt(17), gapTx); err != nil {
+		return err
+	}
+	for i := 0; i < 2; i++ {
+		gapped, err := run(-1, false, 0)
+		if err != nil {
+			return err
+		}
+		if gapped.Gaps != 1 || gapped.Blocks != 1 {
+			return fmt.Errorf("error resumed audit over a missing height (run %d): %s; want the gap reported and the block after it "+
+				"checked each time", i, gapped.Summary())
+		}
+	}
+	log.Printf("✓ audit reports a height with no block and does not checkpoint past it\n")
+	// A block recorded with no txs at all is not an audited block either.
+	if err := db.Save([]db.Object{&chain.HeightBlock{Height: 18, BlockHash: [32]byte{0xb1, 0x0c}}}); err != nil {
+		return fmt.Errorf("error saving empty height block; %w", err)
+	}
+	empty, err := run(17, true, 0)
+	if err != nil {
+		return err
+	}
+	if empty.IncompleteBlocks != 1 || empty.Blocks != 2 {
+		return fmt.Errorf("error audit of a block with no txs: %s; want it reported", empty.Summary())
 	}
 	return nil
 }
