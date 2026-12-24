@@ -12,6 +12,7 @@ const (
 	ProcessStatusPopulateP2sh       = "populate-p2sh"
 	ProcessStatusPopulateAddr       = "populate-addr"
 	ProcessStatusPopulateAddrInputs = "populate-addr-inputs"
+	ProcessStatusPopulateP2sh32     = "populate-p2sh32"
 )
 
 type ProcessStatus struct {

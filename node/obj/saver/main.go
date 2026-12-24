@@ -31,6 +31,13 @@ func NewCombined(savers []dbi.TxSave) *CombinedTx {
 	}
 }
 
+// NewCombinedTx returns the savers in the order they must run.
+//
+// INVARIANT: TxMinimal runs before Address. The address saver files P2SH
+// spends by looking up chain rows (spent outputs, and spenders of outputs),
+// and its handling of txs saved in parallel is only complete if every tx's
+// own chain rows are fully written before its address rows are worked out.
+// See Address.
 func NewCombinedTx(verbose bool) *CombinedTx {
 	return NewCombined([]dbi.TxSave{
 		NewTxMinimal(verbose),

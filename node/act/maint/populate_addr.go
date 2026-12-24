@@ -3,6 +3,7 @@ package maint
 import (
 	"context"
 	"fmt"
+	"github.com/jchavannes/btcd/wire"
 	"github.com/jchavannes/jgo/jutil"
 	"github.com/memocash/index/db/client"
 	"github.com/memocash/index/db/item"
@@ -130,7 +131,16 @@ func (p *PopulateAddr) populateShardSingle(shard uint32) (bool, error) {
 		shardStatus = item.NewProcessStatus(uint(shard), p.GetStatusName())
 	}
 	seenTime := time.Now()
-	var objMap = make(map[[57]byte]*addr.SeenTx)
+	var objMap = make(map[addrTxKey]*addr.SeenTx)
+	file := func(address wallet.LockAddr, txHash [32]byte) {
+		objMap[getAddrTxKey(address, txHash)] = &addr.SeenTx{Addr: address, TxHash: txHash, Seen: seenTime}
+	}
+	type prevOutSpender struct {
+		txHash   [32]byte
+		fallback wallet.LockAddr
+	}
+	var p2shPrevOuts []wire.OutPoint
+	var p2shPrevOutTxs = make(map[wire.OutPoint][]prevOutSpender)
 	var checked int
 	if p.Inputs {
 		txInputs, err := chain.GetAllTxInputs(p.Context, shard, shardStatus.Status)
@@ -142,14 +152,38 @@ func (p *PopulateAddr) populateShardSingle(shard uint32) (bool, error) {
 			if jutil.ByteGT(uid, shardStatus.Status) {
 				shardStatus.Status = uid
 			}
-			address, err := wallet.GetAddrFromUnlockScript(txInput.UnlockScript)
-			if err != nil {
+			// As in the live saver: P2PKH from the pubkey, a P2SH spend from
+			// the output it spends, and an input that could be either from
+			// that output if it is P2SH, else from the pubkey.
+			var spender = prevOutSpender{txHash: txInput.TxHash}
+			switch kind, p2pkhAddr := wallet.ClassifyUnlockScript(txInput.UnlockScript); kind {
+			case wallet.UnlockP2pkh:
+				file(p2pkhAddr.LockAddr(), txInput.TxHash)
+				continue
+			case wallet.UnlockAmbiguous:
+				spender.fallback = p2pkhAddr.LockAddr()
+			case wallet.UnlockP2sh:
+			default:
 				continue
 			}
-			objMap[getAddrTxHashId(*address, txInput.TxHash)] = &addr.SeenTx{
-				Addr:   *address,
-				TxHash: txInput.TxHash,
-				Seen:   seenTime,
+			prevOut := wire.OutPoint{Hash: txInput.PrevHash, Index: txInput.PrevIndex}
+			if _, ok := p2shPrevOutTxs[prevOut]; !ok {
+				p2shPrevOuts = append(p2shPrevOuts, prevOut)
+			}
+			p2shPrevOutTxs[prevOut] = append(p2shPrevOutTxs[prevOut], spender)
+		}
+		spentAddrs, err := addr.GetSpentOutputAddrs(p.Context, p2shPrevOuts)
+		if err != nil {
+			return false, fmt.Errorf("error getting spent output addresses for populate addr shard: %d; %w", shard, err)
+		}
+		for _, prevOut := range p2shPrevOuts {
+			address, found := spentAddrs[prevOut]
+			for _, spender := range p2shPrevOutTxs[prevOut] {
+				if found && address.IsP2SH() {
+					file(address, spender.txHash)
+				} else if !spender.fallback.IsZero() {
+					file(spender.fallback, spender.txHash)
+				}
 			}
 		}
 		checked = len(txInputs)
@@ -163,20 +197,40 @@ func (p *PopulateAddr) populateShardSingle(shard uint32) (bool, error) {
 			if jutil.ByteGT(uid, shardStatus.Status) {
 				shardStatus.Status = uid
 			}
-			address, err := wallet.GetAddrFromLockScript(txOutput.LockScript)
+			address, err := wallet.GetLockAddrFromLockScript(txOutput.LockScript)
 			if err != nil {
 				continue
 			}
-			objMap[getAddrTxHashId(*address, txOutput.TxHash)] = &addr.SeenTx{
-				Addr:   *address,
+			objMap[getAddrTxKey(address, txOutput.TxHash)] = &addr.SeenTx{
+				Addr:   address,
 				TxHash: txOutput.TxHash,
 				Seen:   seenTime,
 			}
 		}
 		checked = len(txOutputs)
 	}
+	// Date each row by its tx's earliest seen time, as the live saver does:
+	// the time is part of the key, so any other time would add a second row
+	// for a tx the live saver already filed. Only a tx with no seen row
+	// keeps the run time.
+	var txHashes = make([][32]byte, 0, len(objMap))
+	var hasTxHash = make(map[[32]byte]bool, len(objMap))
+	for key := range objMap {
+		if !hasTxHash[key.TxHash] {
+			hasTxHash[key.TxHash] = true
+			txHashes = append(txHashes, key.TxHash)
+		}
+	}
+	txSeens, err := chain.GetTxSeens(p.Context, txHashes)
+	if err != nil && !client.IsEntryNotFoundError(err) {
+		return false, fmt.Errorf("error getting tx seens for populate addr shard: %d; %w", shard, err)
+	}
+	seenTimes := addr.EarliestSeens(txSeens)
 	var objectsToSave = make([]db.Object, 0, len(objMap))
 	for _, obj := range objMap {
+		if seen, ok := seenTimes[obj.TxHash]; ok {
+			obj.Seen = seen
+		}
 		objectsToSave = append(objectsToSave, obj)
 	}
 	if err := db.Save(objectsToSave); err != nil {

@@ -41,12 +41,27 @@ func ToMemoProfiles(ctx context.Context, fields []Field, profiles []*model.Profi
 	return nil
 }
 
+// getAddresses returns the distinct memo keys of the profiles, in first
+// order. Memo activity is keyed by 20-byte address, so a P2SH32 profile has
+// no key and is left out: it stays empty apart from its lock. An address
+// requested more than once is one key: it is read once and its rows handed
+// to every profile under it through getProfileIndexMap, so no profile gets
+// a row more than once.
 func (a *MemoProfile) getAddresses() [][25]byte {
 	a.Mutex.Lock()
 	defer a.Mutex.Unlock()
 	var addresses [][25]byte
+	var seen = make(map[[25]byte]struct{}, len(a.Profiles))
 	for i := range a.Profiles {
-		addresses = append(addresses, a.Profiles[i].Address)
+		if a.Profiles[i].Address.IsP2SH32() {
+			continue
+		}
+		address := a.Profiles[i].Address.Addr()
+		if _, ok := seen[address]; ok {
+			continue
+		}
+		seen[address] = struct{}{}
+		addresses = append(addresses, address)
 	}
 	return addresses
 }
@@ -56,7 +71,10 @@ func (a *MemoProfile) getProfileIndexMap() map[[25]byte][]int {
 	defer a.Mutex.Unlock()
 	m := make(map[[25]byte][]int, len(a.Profiles))
 	for i := range a.Profiles {
-		m[a.Profiles[i].Address] = append(m[a.Profiles[i].Address], i)
+		if a.Profiles[i].Address.IsP2SH32() {
+			continue
+		}
+		m[a.Profiles[i].Address.Addr()] = append(m[a.Profiles[i].Address.Addr()], i)
 	}
 	return m
 }
@@ -142,10 +160,10 @@ func (a *MemoProfile) AttachFollowing() {
 		for _, i := range profileIndexMap[addr] {
 			for _, addrMemoFollow := range addrMemoFollows {
 				follow := &model.Follow{
-					Address:       addrMemoFollow.Addr,
+					Address:       model.NewAddress(addrMemoFollow.Addr),
 					TxHash:        addrMemoFollow.TxHash,
 					Unfollow:      addrMemoFollow.Unfollow,
-					FollowAddress: addrMemoFollow.FollowAddr,
+					FollowAddress: model.NewAddress(addrMemoFollow.FollowAddr),
 				}
 				a.Profiles[i].Following = append(a.Profiles[i].Following, follow)
 				allFollows = append(allFollows, follow)
@@ -183,10 +201,10 @@ func (a *MemoProfile) AttachFollowers() {
 		for _, i := range profileIndexMap[addr] {
 			for _, addrMemoFollow := range addrMemoFollows {
 				follow := &model.Follow{
-					Address:       addrMemoFollow.Addr,
+					Address:       model.NewAddress(addrMemoFollow.Addr),
 					TxHash:        addrMemoFollow.TxHash,
 					Unfollow:      addrMemoFollow.Unfollow,
-					FollowAddress: addrMemoFollow.FollowAddr,
+					FollowAddress: model.NewAddress(addrMemoFollow.FollowAddr),
 				}
 				a.Profiles[i].Followers = append(a.Profiles[i].Followers, follow)
 				allFollows = append(allFollows, follow)
@@ -253,9 +271,9 @@ func mergeLinkRequests(addrRequests []*memo.AddrLinkRequest, parentRequests []*m
 		items = append(items, linkRequestPageItem{
 			seen: request.Seen,
 			request: &model.LinkRequest{
-				Address:       request.Addr,
+				Address:       model.NewAddress(request.Addr),
 				TxHash:        request.TxHash,
-				ParentAddress: request.ParentAddr,
+				ParentAddress: model.NewAddress(request.ParentAddr),
 				Message:       request.Message,
 			},
 		})
@@ -268,9 +286,9 @@ func mergeLinkRequests(addrRequests []*memo.AddrLinkRequest, parentRequests []*m
 		items = append(items, linkRequestPageItem{
 			seen: request.Seen,
 			request: &model.LinkRequest{
-				Address:       request.Addr,
+				Address:       model.NewAddress(request.Addr),
 				TxHash:        request.TxHash,
-				ParentAddress: request.ParentAddr,
+				ParentAddress: model.NewAddress(request.ParentAddr),
 				Message:       request.Message,
 			},
 		})
@@ -321,7 +339,7 @@ func (a *MemoProfile) AttachRooms() {
 		for _, i := range indices {
 			roomFollow := &model.RoomFollow{
 				Name:     lockRoomFollow.Room,
-				Address:  lockRoomFollow.Addr,
+				Address:  model.NewAddress(lockRoomFollow.Addr),
 				TxHash:   lockRoomFollow.TxHash,
 				Unfollow: lockRoomFollow.Unfollow,
 			}
@@ -343,7 +361,7 @@ func (a *MemoProfile) AttachNames() {
 	}
 	var allSetNames []*model.SetName
 	for _, address := range a.getAddresses() {
-		allSetNames = append(allSetNames, &model.SetName{Address: address})
+		allSetNames = append(allSetNames, &model.SetName{Address: model.NewAddress(address)})
 	}
 	if err := ToMemoSetNames(a.Ctx, GetPrefixFields(a.Fields, "name"), allSetNames); err != nil {
 		a.AddError(fmt.Errorf("error attaching to names for memo profiles; %w", err))
@@ -356,7 +374,7 @@ func (a *MemoProfile) AttachNames() {
 		if !SetNameExists(setName) {
 			continue
 		}
-		for _, i := range profileIndexMap[setName.Address] {
+		for _, i := range profileIndexMap[setName.Address.Addr()] {
 			a.Profiles[i].Name = setName
 		}
 	}
@@ -369,7 +387,7 @@ func (a *MemoProfile) AttachProfiles() {
 	}
 	var allSetProfiles []*model.SetProfile
 	for _, address := range a.getAddresses() {
-		allSetProfiles = append(allSetProfiles, &model.SetProfile{Address: address})
+		allSetProfiles = append(allSetProfiles, &model.SetProfile{Address: model.NewAddress(address)})
 	}
 	if err := ToMemoSetProfiles(a.Ctx, GetPrefixFields(a.Fields, "profile"), allSetProfiles); err != nil {
 		a.AddError(fmt.Errorf("error attaching to profiles for memo profiles; %w", err))
@@ -382,7 +400,7 @@ func (a *MemoProfile) AttachProfiles() {
 		if !SetProfileExists(setProfile) {
 			continue
 		}
-		for _, i := range profileIndexMap[setProfile.Address] {
+		for _, i := range profileIndexMap[setProfile.Address.Addr()] {
 			a.Profiles[i].Profile = setProfile
 		}
 	}
@@ -395,7 +413,7 @@ func (a *MemoProfile) AttachPics() {
 	}
 	var allSetPics []*model.SetPic
 	for _, address := range a.getAddresses() {
-		allSetPics = append(allSetPics, &model.SetPic{Address: address})
+		allSetPics = append(allSetPics, &model.SetPic{Address: model.NewAddress(address)})
 	}
 	if err := ToMemoSetPics(a.Ctx, GetPrefixFields(a.Fields, "pic"), allSetPics); err != nil {
 		a.AddError(fmt.Errorf("error attaching to pics for memo profiles; %w", err))
@@ -408,7 +426,7 @@ func (a *MemoProfile) AttachPics() {
 		if !SetPicExists(setPic) {
 			continue
 		}
-		for _, i := range profileIndexMap[setPic.Address] {
+		for _, i := range profileIndexMap[setPic.Address.Addr()] {
 			a.Profiles[i].Pic = setPic
 		}
 	}

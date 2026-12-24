@@ -24,6 +24,8 @@ func GetCommand() *cobra.Command {
 	populateP2shDirectCmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
 	populateAddrOutputsCmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
 	populateAddrInputsCmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
+	populateP2sh32Cmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
+	populateP2sh32Cmd.Flags().Bool(FlagDryRun, false, "Only count; write and checkpoint nothing")
 	backfillCmd.Flags().Int64(FlagStart, 0, "Start height (required)")
 	backfillCmd.Flags().Int64(FlagEnd, 0, "End height (required)")
 	backfillCmd.MarkFlagRequired(FlagStart)
@@ -54,6 +56,7 @@ func GetCommand() *cobra.Command {
 		populateP2shDirectCmd,
 		populateAddrOutputsCmd,
 		populateAddrInputsCmd,
+		populateP2sh32Cmd,
 		populateSeenPostsCmd,
 		populateLinkRequestParentsCmd,
 		doubleSpendCmd,

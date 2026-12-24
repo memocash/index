@@ -59,7 +59,8 @@ func TestP2sh32LockScript(t *testing.T) {
 }
 
 // The spend's redeem script hashes (HASH256) to the output's committed hash,
-// and its HASH160 is the P2SH20 alias the index records inputs under.
+// and its HASH160 is the P2SH20 address of the same script (the form the
+// legacy unlock path, and so memo attribution, yields).
 func TestP2sh32UnlockScript(t *testing.T) {
 	redeemScript, err := wallet.GetP2shRedeemScriptFromUnlockScript(p2sh32Unlock)
 	if err != nil {
@@ -70,17 +71,17 @@ func TestP2sh32UnlockScript(t *testing.T) {
 		t.Fatalf("redeem script HASH256 %x does not match lock hash %x", addr32[:], p2sh32Hash)
 	}
 	if !addr.IsP2SH() {
-		t.Fatalf("expected p2sh20 alias, got %s", addr)
+		t.Fatalf("expected p2sh20 address, got %s", addr)
 	}
-	// The legacy unlock path yields the same alias.
-	aliasAddr, err := wallet.GetAddrFromUnlockScript(p2sh32Unlock)
+	// The legacy unlock path yields the same P2SH20 address.
+	unlockAddr, err := wallet.GetAddrFromUnlockScript(p2sh32Unlock)
 	if err != nil {
 		t.Fatalf("error getting addr from unlock script: %v", err)
 	}
-	if *aliasAddr != addr {
-		t.Fatalf("alias mismatch: %s vs %s", aliasAddr, addr)
+	if *unlockAddr != addr {
+		t.Fatalf("unlock address mismatch: %s vs %s", unlockAddr, addr)
 	}
-	t.Logf("p2sh20 alias: %s, p2sh32: %s", addr, addr32)
+	t.Logf("p2sh20: %s, p2sh32: %s", addr, addr32)
 }
 
 func TestLockAddrLegacy(t *testing.T) {

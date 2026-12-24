@@ -52,8 +52,8 @@ func GetP2sh32AddrFromLockScript(lockScript []byte) (*Addr32, error) {
 // GetP2shRedeemScriptFromUnlockScript returns the redeem script a P2SH-shaped
 // unlock script carries as its final push. A P2SH20 spend and a P2SH32 spend
 // of the same script have identical unlock scripts; which hash the output
-// demanded is only known from the output, so callers that want an address
-// derive both (see GetP2shAddrsFromRedeemScript).
+// demanded is only known from the output, so a spend's address is taken
+// from the output it spends, never from this script.
 func GetP2shRedeemScriptFromUnlockScript(unlockScript []byte) ([]byte, error) {
 	if len(unlockScript) < 2 {
 		return nil, fmt.Errorf("error unlock script is too short for p2sh")

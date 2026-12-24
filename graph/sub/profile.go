@@ -3,16 +3,21 @@ package sub
 import (
 	"context"
 	"fmt"
+	"log"
+
 	"github.com/memocash/index/db/item/memo"
 	"github.com/memocash/index/graph/attach"
 	"github.com/memocash/index/graph/model"
-	"log"
 )
 
+// Profile streams profile updates for a set of addresses. Memo activity is
+// keyed by 20-byte address; the caller passes those keys (see
+// model.AddressesToMemoAddrs), so a P2SH32 address is simply not followed.
 type Profile struct {
 	Addresses        [][25]byte
 	AddrUpdateChan   chan [25]byte
 	Cancel           context.CancelFunc
+	Fields           attach.Fields
 	NameAddresses    [][25]byte
 	ProfileAddresses [][25]byte
 	PicAddresses     [][25]byte
@@ -20,10 +25,13 @@ type Profile struct {
 
 func (p *Profile) Listen(ctx context.Context, addresses [][25]byte, fields attach.Fields) (<-chan *model.Profile, error) {
 	ctx, p.Cancel = context.WithCancel(ctx)
+	p.Fields = fields
 	if err := p.SetupAddresses(addresses); err != nil {
 		return nil, fmt.Errorf("error setting up lock hashes for profile; %w", err)
 	}
-	if fields.HasField("following") {
+	// With no memo key (only P2SH32 addresses were asked for) there is
+	// nothing to listen to.
+	if fields.HasField("following") && len(p.Addresses) > 0 {
 		if err := p.ListenFollowing(ctx, p.Addresses); err != nil {
 			return nil, fmt.Errorf("error listening following; %w", err)
 		}
@@ -31,7 +39,7 @@ func (p *Profile) Listen(ctx context.Context, addresses [][25]byte, fields attac
 			return nil, fmt.Errorf("error setting up following lock hashes for profile subscription; %w", err)
 		}
 	}
-	if fields.HasField("followers") {
+	if fields.HasField("followers") && len(p.Addresses) > 0 {
 		if err := p.ListenFollowers(ctx, p.Addresses); err != nil {
 			return nil, fmt.Errorf("error listening followers; %w", err)
 		}
@@ -138,6 +146,17 @@ func (p *Profile) SetupFollowersLockHashes(ctx context.Context, fields attach.Fi
 	return nil
 }
 
+// forward sends an updated address to the profile loop until the
+// subscription ends.
+func (p *Profile) forward(ctx context.Context, addr [25]byte) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case p.AddrUpdateChan <- addr:
+		return true
+	}
+}
+
 func (p *Profile) ListenFollowing(ctx context.Context, addrs [][25]byte) error {
 	addrMemoFollowingListener, err := memo.ListenAddrFollows(ctx, addrs)
 	if err != nil {
@@ -151,10 +170,9 @@ func (p *Profile) ListenFollowing(ctx context.Context, addrs [][25]byte) error {
 			case <-ctx.Done():
 				return
 			case addrMemoFollow, ok := <-addrMemoFollowingListener:
-				if !ok {
+				if !ok || !p.forward(ctx, addrMemoFollow.Addr) {
 					return
 				}
-				p.AddrUpdateChan <- addrMemoFollow.Addr
 			}
 		}
 	}()
@@ -174,10 +192,9 @@ func (p *Profile) ListenFollowers(ctx context.Context, addrs [][25]byte) error {
 			case <-ctx.Done():
 				return
 			case lockMemoFollow, ok := <-lockMemoFollowerListener:
-				if !ok {
+				if !ok || !p.forward(ctx, lockMemoFollow.Addr) {
 					return
 				}
-				p.AddrUpdateChan <- lockMemoFollow.Addr
 			}
 		}
 	}()
@@ -197,10 +214,9 @@ func (p *Profile) ListenNames(ctx context.Context, addrs [][25]byte) error {
 			case <-ctx.Done():
 				return
 			case lockMemoName, ok := <-lockMemoNameListener:
-				if !ok {
+				if !ok || !p.forward(ctx, lockMemoName.Addr) {
 					return
 				}
-				p.AddrUpdateChan <- lockMemoName.Addr
 			}
 		}
 	}()
@@ -220,10 +236,9 @@ func (p *Profile) ListenProfiles(ctx context.Context, addrs [][25]byte) error {
 			case <-ctx.Done():
 				return
 			case lockMemoProfile, ok := <-lockMemoProfileListener:
-				if !ok {
+				if !ok || !p.forward(ctx, lockMemoProfile.Addr) {
 					return
 				}
-				p.AddrUpdateChan <- lockMemoProfile.Addr
 			}
 		}
 	}()
@@ -243,39 +258,40 @@ func (p *Profile) ListenPics(ctx context.Context, addrs [][25]byte) error {
 			case <-ctx.Done():
 				return
 			case lockMemoProfilePic, ok := <-lockMemoProfilePicListener:
-				if !ok {
+				if !ok || !p.forward(ctx, lockMemoProfilePic.Addr) {
 					return
 				}
-				p.AddrUpdateChan <- lockMemoProfilePic.Addr
 			}
 		}
 	}()
 	return nil
 }
 
+// GetProfileChan attaches and emits a profile for each updated address. The
+// update channel is never closed: the listeners that send on it stop with
+// the context, and a close would race their sends.
 func (p *Profile) GetProfileChan(ctx context.Context) <-chan *model.Profile {
 	var profileChan = make(chan *model.Profile)
 	go func() {
 		defer func() {
-			close(p.AddrUpdateChan)
 			close(profileChan)
 			p.Cancel()
 		}()
-		profileFields := attach.GetFields(ctx)
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case addr, ok := <-p.AddrUpdateChan:
-				if !ok {
-					return
-				}
-				var profile = &model.Profile{Address: addr}
-				if err := attach.ToMemoProfiles(ctx, profileFields, []*model.Profile{profile}); err != nil {
+			case addr := <-p.AddrUpdateChan:
+				var profile = &model.Profile{Address: model.NewAddress(addr)}
+				if err := attach.ToMemoProfiles(ctx, p.Fields, []*model.Profile{profile}); err != nil {
 					log.Printf("error attaching to memo profiles for profile subscription resolver; %v", err)
 					return
 				}
-				profileChan <- profile
+				select {
+				case <-ctx.Done():
+					return
+				case profileChan <- profile:
+				}
 			}
 		}
 	}()

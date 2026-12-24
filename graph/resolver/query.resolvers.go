@@ -193,7 +193,7 @@ func (r *queryResolver) Posts(ctx context.Context, txHashes []model.Hash) ([]*mo
 		if post := storedByHash[txHash]; post != nil {
 			posts = append(posts, &model.Post{
 				TxHash:  post.TxHash,
-				Address: post.Addr,
+				Address: model.NewAddress(post.Addr),
 				Text:    post.Post,
 			})
 		}
@@ -312,7 +312,7 @@ func (r *subscriptionResolver) Address(ctx context.Context, address model.Addres
 func (r *subscriptionResolver) Addresses(ctx context.Context, addresses []model.Address) (<-chan *model.Tx, error) {
 	OpenSubscriptionWithRequest(ctx, "addresses")
 	ctx, cancel := context.WithCancel(ctx)
-	addrSeenTxsListener, err := addr.ListenAddrSeenTxs(ctx, model.AddressesToArrays(addresses))
+	addrSeenTxsListener, err := addr.ListenAddrSeenTxs(ctx, model.AddressesToLockAddrs(addresses))
 	if err != nil {
 		cancel()
 		return nil, InternalError{fmt.Errorf("error getting addr seen txs listener for address subscription; %w", err)}
@@ -367,7 +367,7 @@ func (r *subscriptionResolver) Posts(ctx context.Context, hashes []model.Hash) (
 func (r *subscriptionResolver) Profiles(ctx context.Context, addresses []model.Address) (<-chan *model.Profile, error) {
 	OpenSubscriptionWithRequest(ctx, "profiles")
 	var profile = new(sub.Profile)
-	profileChan, err := profile.Listen(ctx, model.AddressesToArrays(addresses), attach.GetFields(ctx))
+	profileChan, err := profile.Listen(ctx, model.AddressesToMemoAddrs(addresses), attach.GetFields(ctx))
 	if err != nil {
 		return nil, InternalError{fmt.Errorf("error getting profile listener for subscription; %w", err)}
 	}
@@ -389,7 +389,7 @@ func (r *subscriptionResolver) Rooms(ctx context.Context, names []string) (<-cha
 func (r *subscriptionResolver) RoomFollows(ctx context.Context, addresses []model.Address) (<-chan *model.RoomFollow, error) {
 	OpenSubscriptionWithRequest(ctx, "room follows")
 	var roomFollow = new(sub.RoomFollow)
-	roomFollowsChan, err := roomFollow.Listen(ctx, model.AddressesToArrays(addresses))
+	roomFollowsChan, err := roomFollow.Listen(ctx, model.AddressesToMemoAddrs(addresses), attach.GetFields(ctx))
 	if err != nil {
 		return nil, InternalError{fmt.Errorf("error getting room follow listener for subscription; %w", err)}
 	}

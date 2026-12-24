@@ -14,7 +14,7 @@ type RoomFollow struct {
 	Cancel context.CancelFunc
 }
 
-func (r *RoomFollow) Listen(ctx context.Context, addresses [][25]byte) (<-chan *model.RoomFollow, error) {
+func (r *RoomFollow) Listen(ctx context.Context, addresses [][25]byte, fields attach.Fields) (<-chan *model.RoomFollow, error) {
 	ctx, r.Cancel = context.WithCancel(ctx)
 	var roomFollowChan = make(chan *model.RoomFollow)
 	lockRoomFollowListener, err := memo.ListenAddrRoomFollows(ctx, addresses)
@@ -27,7 +27,6 @@ func (r *RoomFollow) Listen(ctx context.Context, addresses [][25]byte) (<-chan *
 			close(roomFollowChan)
 			r.Cancel()
 		}()
-		fields := attach.GetFields(ctx)
 		for {
 			select {
 			case <-ctx.Done():
@@ -38,7 +37,7 @@ func (r *RoomFollow) Listen(ctx context.Context, addresses [][25]byte) (<-chan *
 				}
 				var roomFollow = &model.RoomFollow{
 					Name:     lockRoomFollow.Room,
-					Address:  lockRoomFollow.Addr,
+					Address:  model.NewAddress(lockRoomFollow.Addr),
 					Unfollow: lockRoomFollow.Unfollow,
 					TxHash:   lockRoomFollow.TxHash,
 				}
@@ -46,7 +45,11 @@ func (r *RoomFollow) Listen(ctx context.Context, addresses [][25]byte) (<-chan *
 					log.Printf("error attaching to memo room follows for room follow subscription; %v", err)
 					return
 				}
-				roomFollowChan <- roomFollow
+				select {
+				case <-ctx.Done():
+					return
+				case roomFollowChan <- roomFollow:
+				}
 			}
 		}
 	}()

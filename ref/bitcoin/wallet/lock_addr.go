@@ -23,9 +23,10 @@ import (
 // maps, and it is the type stored where a topic key may be either width.
 //
 // The memo topics never hold a P2SH32 address: memo actions are attributed
-// from unlock scripts, which only ever yield the 20-byte form (a P2SH32
-// spend is recorded under the P2SH20 alias of its redeem script, see
-// addr.P2shLink), so those items keep plain Addr fields.
+// from unlock scripts, which only ever yield the 20-byte form, so those
+// items keep plain Addr fields and a P2SH32 address has no memo key. (A memo
+// action funded by a P2SH32 input is therefore attributed to the P2SH20
+// address of the same redeem script.)
 type LockAddr [LockAddrLengthP2sh32]byte
 
 const (
