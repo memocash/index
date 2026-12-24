@@ -1087,7 +1087,8 @@ func (s *p2sh32State) runMemo() error {
 }
 
 // runBackfill saves txs through the minimal saver only (chain rows, no
-// address rows), then runs the backfill.
+// address rows), plus the rows the old saver would have left for their
+// spends, then runs the backfill and the stray removal.
 func (s *p2sh32State) runBackfill() error {
 	// Spent only as P2SH32: the old saver's row under the P2SH20 hash is a stray.
 	redeemStray := redeemScript(12)
@@ -1164,15 +1165,33 @@ func (s *p2sh32State) runBackfill() error {
 	}); err != nil {
 		return fmt.Errorf("error removing chain rows for backfill; %w", err)
 	}
+	txSeens, err := chain.GetTxSeens(s.ctx, txHashes(spendStray, spendTwin, spendPays, spendLate, spendOpaque, spendToken, spendTokenTwin,
+		spendShaped, spendGoneOut, spendGoneIn))
+	if err != nil {
+		return fmt.Errorf("error getting backfill spender seens; %w", err)
+	}
+	seenTimes := addr.EarliestSeens(txSeens)
+	var oldRows []db.Object
+	for _, old := range []struct {
+		redeem []byte
+		tx     *wire.MsgTx
+	}{{redeemStray, spendStray}, {redeemTwin, spendTwin}, {redeemPays, spendPays}, {redeemLate, spendLate},
+		{redeemOpaque, spendOpaque}, {redeemToken, spendToken}, {redeemTokenTwin, spendTokenTwin}, {redeemShaped, spendShaped},
+		{redeemGoneOut, spendGoneOut}, {redeemGoneIn, spendGoneIn}} {
+		oldRows = append(oldRows, &addr.SeenTx{Addr: p2sh20Of(old.redeem), Seen: seenTimes[old.tx.TxHash()], TxHash: old.tx.TxHash()})
+	}
+	if err := db.Save(oldRows); err != nil {
+		return fmt.Errorf("error saving old saver rows; %w", err)
+	}
 	if err := s.expectHistory("p2sh32 address before backfill", p2sh32Of(redeemStray)); err != nil {
 		return err
 	}
-	run := func(dryRun bool) (*act_maint.PopulateP2sh32, error) {
+	run := func(removeStrays, dryRun bool) (*act_maint.PopulateP2sh32, error) {
 		populate := act_maint.NewPopulateP2sh32(s.ctx)
-		populate.DryRun = dryRun
+		populate.RemoveStrays, populate.DryRun = removeStrays, dryRun
 		populate.LogInterval = time.Millisecond
 		if err := populate.Populate(true); err != nil {
-			return nil, fmt.Errorf("error running populate p2sh32 (dry run %t); %w", dryRun, err)
+			return nil, fmt.Errorf("error running populate p2sh32 (remove strays %t, dry run %t); %w", removeStrays, dryRun, err)
 		}
 		return populate, nil
 	}
@@ -1198,7 +1217,7 @@ func (s *p2sh32State) runBackfill() error {
 		}
 		return nil
 	}
-	dry, err := run(true)
+	dry, err := run(false, true)
 	if err != nil {
 		return err
 	}
@@ -1208,7 +1227,7 @@ func (s *p2sh32State) runBackfill() error {
 	if err := s.expectHistory("p2sh32 address after a dry run", p2sh32Of(redeemStray)); err != nil {
 		return err
 	}
-	populate, err := run(false)
+	populate, err := run(false, false)
 	if err != nil {
 		return err
 	}
@@ -1227,7 +1246,95 @@ func (s *p2sh32State) runBackfill() error {
 	log.Printf("✓ populate-p2sh32 wrote the output and spend rows, the same keys the live saver writes "+
 		"(checked %d, p2sh32 outputs %d, spends %d, saved %d)\n", populate.Checked, populate.Found, populate.Spends, populate.Saved)
 
-	if _, err := run(false); err != nil {
+	strayDry, err := run(true, true)
+	if err != nil {
+		return err
+	}
+	// The two strays: the bare and the token-carrying P2SH32-only spends.
+	if strayDry.Strays != 2 || strayDry.Removed != 0 {
+		return fmt.Errorf("error stray dry run: %d strays, %d removed, want 2 and 0", strayDry.Strays, strayDry.Removed)
+	}
+	if err := s.expectHistory("token stray after a dry run", p2sh20Of(redeemToken), spendToken); err != nil {
+		return err
+	}
+	// The two here, and the three spenders the ambiguous spend phase took a
+	// chain row from.
+	if strayDry.Unchecked != 5 {
+		return fmt.Errorf("error stray dry run left %d spenders unchecked, want the five with a chain row missing", strayDry.Unchecked)
+	}
+	for _, kept := range []struct {
+		name   string
+		redeem []byte
+		tx     *wire.MsgTx
+	}{{"late twin output", redeemLate, spendLate}, {"unresolved lock", redeemOpaque, spendOpaque},
+		{"missing last output", redeemGoneOut, spendGoneOut}, {"missing second input", redeemGoneIn, spendGoneIn}} {
+		if err := s.expectHistory(kept.name+" row after a dry run", p2sh20Of(kept.redeem), kept.tx); err != nil {
+			return err
+		}
+	}
+	if err := s.expectHistory("stray after a dry run", p2sh20Of(redeemStray), spendStray); err != nil {
+		return err
+	}
+	removal, err := run(true, false)
+	if err != nil {
+		return err
+	}
+	if removal.Strays != 2 || removal.Removed != 2 || removal.Unchecked != 5 {
+		return fmt.Errorf("error stray removal: %d strays, %d removed, %d unchecked, want 2, 2 and 5",
+			removal.Strays, removal.Removed, removal.Unchecked)
+	}
+	expectP2sh20 := func(when string) error {
+		if err := s.expectHistory("stray "+when, p2sh20Of(redeemStray)); err != nil {
+			return err
+		}
+		if err := s.expectHistory("stray of a token-carrying p2sh32 output "+when, p2sh20Of(redeemToken)); err != nil {
+			return err
+		}
+		if err := s.expectHistory("row of a tx that also spends the token-carrying p2sh20 form "+when,
+			p2sh20Of(redeemTokenTwin), spendTokenTwin); err != nil {
+			return err
+		}
+		if err := s.expectHistory("row of a tx that also spends the p2sh20 form with a p2pkh-shaped unlock "+when,
+			p2sh20Of(redeemShaped), spendShaped); err != nil {
+			return err
+		}
+		if err := s.expectHistory("row of a tx that also spends the p2sh20 form "+when, p2sh20Of(redeemTwin), spendTwin); err != nil {
+			return err
+		}
+		if err := s.expectHistory("row of a tx that pays to the p2sh20 form "+when, p2sh20Of(redeemPays), spendPays); err != nil {
+			return err
+		}
+		if err := s.expectHistory("row of a tx paying the p2sh20 form past the read cap "+when,
+			p2sh20Of(redeemLate), spendLate); err != nil {
+			return err
+		}
+		if err := s.expectHistory("row of a tx spending an output with an unresolved lock "+when,
+			p2sh20Of(redeemOpaque), spendOpaque); err != nil {
+			return err
+		}
+		if err := s.expectHistory("row of a tx paying the p2sh20 form in a missing last output "+when,
+			p2sh20Of(redeemGoneOut), spendGoneOut); err != nil {
+			return err
+		}
+		return s.expectHistory("row of a tx spending the p2sh20 form with a missing second input "+when,
+			p2sh20Of(redeemGoneIn), spendGoneIn)
+	}
+	if err := expectP2sh20("after removal"); err != nil {
+		return err
+	}
+	log.Printf("✓ --remove-strays --dry-run reports the two strays; removal deletes them and keeps the legitimate rows, " +
+		"and the rows it cannot rule out (unresolved lock, spender with a chain row missing)\n")
+	again, err := run(true, false)
+	if err != nil {
+		return err
+	}
+	if again.Strays != 0 || again.Removed != 0 {
+		return fmt.Errorf("error second stray removal: %d strays, %d removed, want none", again.Strays, again.Removed)
+	}
+	if _, err := run(false, false); err != nil {
+		return err
+	}
+	if err := expectP2sh20("after a second run"); err != nil {
 		return err
 	}
 	if err := expectP2sh32("after a second run"); err != nil {
@@ -1236,7 +1343,7 @@ func (s *p2sh32State) runBackfill() error {
 	if err := s.runBackfillMatchesLive(); err != nil {
 		return err
 	}
-	log.Printf("✓ a second run changes nothing\n")
+	log.Printf("✓ a second run of both modes changes nothing\n")
 
 	cancelled, cancel := context.WithCancel(s.ctx)
 	cancel()

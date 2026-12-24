@@ -13,6 +13,7 @@ const (
 	FlagSave         = "save"
 	FlagDoubleSpends = "double-spends"
 	FlagVerify       = "verify"
+	FlagRemoveStrays = "remove-strays"
 )
 
 var maintCommand = &cobra.Command{
@@ -25,7 +26,8 @@ func GetCommand() *cobra.Command {
 	populateAddrOutputsCmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
 	populateAddrInputsCmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
 	populateP2sh32Cmd.Flags().BoolP(FlagRestart, "", false, "Restart from beginning")
-	populateP2sh32Cmd.Flags().Bool(FlagDryRun, false, "Only count; write and checkpoint nothing")
+	populateP2sh32Cmd.Flags().Bool(FlagRemoveStrays, false, "Remove stray P2SH20 rows of P2SH32 spends instead of writing rows")
+	populateP2sh32Cmd.Flags().Bool(FlagDryRun, false, "Only count; write, remove and checkpoint nothing")
 	backfillCmd.Flags().Int64(FlagStart, 0, "Start height (required)")
 	backfillCmd.Flags().Int64(FlagEnd, 0, "End height (required)")
 	backfillCmd.MarkFlagRequired(FlagStart)
